@@ -1,0 +1,18 @@
+# Local account profiles and the active-profile symlink. Do not commit real accounts.
+profiles/*
+!profiles/.keep
+!profiles/default/
+profiles/default/**
+!profiles/default/.keep
+
+# Shared Claude conversation/resume state. Only keep the directory placeholder.
+shared/claude/**
+!shared/claude/.keep
+
+# Local backups contain credentials.
+backups/*
+!backups/.keep
+
+# Reassembled runtime is generated from tracked split parts.
+runtime/claude/versions/2.1.201
+runtime/claude/versions/*.tmp.*
