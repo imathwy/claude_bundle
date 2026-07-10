@@ -184,11 +184,26 @@ secure_profile_perms() {
   find "$home" -xdev -type f -exec chmod go-rwx {} + 2>/dev/null || true
 }
 
+ensure_lean_mcp_config() {
+  local home="$1" config launcher
+  config="$home/.claude.json"
+  if [ -f "$config" ] && grep -q '"lean-lsp"' "$config"; then
+    chmod 600 "$config" 2>/dev/null || true
+    return 0
+  fi
+  launcher="$(resolve_launcher)"
+  HOME="$home" "$launcher" mcp add --scope user lean-lsp -- uvx lean-lsp-mcp >/dev/null || \
+    die "failed to install Lean MCP in profile: $home"
+  [ -f "$config" ] || die "Claude did not write profile config: $config"
+  chmod 600 "$config" 2>/dev/null || true
+}
+
 ensure_profile_scaffold() {
   local home="$1"
   mkdir -p "$home/.claude" "$home/.config" "$home/.cache" "$home/.local/share" "$home/.local/bin"
   chmod 700 "$home" "$home/.claude" "$home/.config" "$home/.cache" "$home/.local" "$home/.local/share" "$home/.local/bin" 2>/dev/null || true
   [ -f "$home/.claude.json" ] && chmod 600 "$home/.claude.json" 2>/dev/null || true
+  ensure_lean_mcp_config "$home"
 }
 
 ensure_shared_state() {
