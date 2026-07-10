@@ -27,7 +27,7 @@ Current safety gates:
 - Each profile gets `~/.local/bin/claude` as a relative symlink to the bundled runtime, so Claude Code internal checks do not depend on an external install.
 - Claude subprocesses export `DISABLE_AUTOUPDATER=1`, `DISABLE_UPDATES=1`, `CLAUDE_CODE_PACKAGE_MANAGER_AUTO_UPDATE=0`, `CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL=1`, and `CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL=1` to reduce automatic downloads into profiles.
 - Imported profiles are copied into this bundle; they are not linked to the source path.
-- Imported profiles reject symlinks that point outside the profile.
+- Imported profiles reject symlinks that point outside the profile, except uv's cached `bin/python*` links to executable system Python interpreters under `/usr/bin` or `/usr/local/bin`.
 - Shared conversation state rejects symlinks that point outside `shared/claude/`.
 
 Explicit override switches:
