@@ -461,7 +461,7 @@ switch_profile() {
 }
 
 run_claude() {
-  local home="$1" launcher tz
+  local home="$1" launcher tz host_home="${HOME:-}"
   shift
   launcher="$(resolve_launcher)"
   tz="${CLAUDE_TZ:-$DEFAULT_TZ}"
@@ -483,7 +483,7 @@ run_claude() {
   export CLAUDE_CODE_PACKAGE_MANAGER_AUTO_UPDATE=0
   export CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL=1
   export CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL=1
-  export PATH="$BIN_DIR:$home/.local/bin:$PATH"
+  export PATH="$BIN_DIR:$home/.local/bin:${host_home:+$host_home/.local/bin:}$PATH"
   exec "$launcher" "$@"
 }
 
