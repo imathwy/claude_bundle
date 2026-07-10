@@ -44,6 +44,13 @@ Resume with a specific account without changing commands first:
 ./bin/claude-profile resume account-b
 ```
 
+## Lean LSP MCP
+
+Every profile automatically registers the `lean-lsp` stdio MCP server using
+`uvx lean-lsp-mcp`. New profiles receive the same user-scope entry on first
+initialization. The `uvx` executable is a host prerequisite; run
+`uvx --version` before starting Claude and install `uv` if it is missing.
+
 ## Shared Conversations
 
 Login/auth state is per profile, but conversation and resume state is shared. This lets different accounts see the same local conversation list and resume data.
