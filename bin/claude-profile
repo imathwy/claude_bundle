@@ -324,17 +324,20 @@ profile_symlink_target_allowed() {
 }
 
 lean_toolchain_link_allowed() {
-  local root="$1" link="$2" target="$3" rel toolchain_root name
+  local root="$1" link="$2" target="$3" rel elan_root name
   rel="${link#$root/}"
   case "$rel" in
-    .local/bin/lean|.local/bin/lake) ;;
+    .local/bin/lean|.local/bin/lake|.local/bin/elan) ;;
     *) return 1 ;;
   esac
-  toolchain_root="${ELAN_HOME:-/volume/math/users/zcwang/.elan}/toolchains"
-  toolchain_root="$(resolve_path "$toolchain_root")"
-  path_under "$target" "$toolchain_root" || return 1
+  elan_root="$(resolve_path "${ELAN_HOME:-/volume/math/users/zcwang/.elan}")"
+  path_under "$target" "$elan_root/toolchains" || path_under "$target" "$elan_root/bin" || return 1
   name="$(basename "$target")"
-  [ "$name" = "lean" ] || [ "$name" = "lake" ] || return 1
+  case "$rel" in
+    .local/bin/lean) [ "$name" = "lean" ] ;;
+    .local/bin/lake) [ "$name" = "lake" ] ;;
+    .local/bin/elan) [ "$name" = "elan" ] ;;
+  esac
   [ -f "$target" ] && [ -x "$target" ]
 }
 
