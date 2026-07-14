@@ -37,7 +37,8 @@ CLAUDE_CODE_ATTRIBUTION_HEADER=0
 
 The wrapper loads this file only for that profile and enables the explicit
 provider-environment override gate for that run. The file is ignored by Git
-and must never be committed.
+and must never be committed. If `ANTHROPIC_AUTH_TOKEN=` is left empty, an
+already-exported token is preserved instead.
 
 Switch accounts:
 

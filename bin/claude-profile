@@ -436,6 +436,7 @@ load_profile_env() {
         \"*\") value="${value:1:${#value}-2}" ;;
         \'*\') value="${value:1:${#value}-2}" ;;
       esac
+      [ "$key" = ANTHROPIC_AUTH_TOKEN ] && [ -z "$value" ] && continue
       export "$key=$value"
     else
       die "invalid profile API env line in $env_file (allowed keys: ANTHROPIC_BASE_URL, ANTHROPIC_AUTH_TOKEN, CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC, CLAUDE_CODE_ATTRIBUTION_HEADER)"
