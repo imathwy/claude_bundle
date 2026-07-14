@@ -25,6 +25,20 @@ Create one profile per Claude subscription account:
 ./bin/claude-profile run account-a
 ```
 
+For a profile using an Anthropic-compatible API endpoint, create
+`profiles/<name>/.claude/profile.env` (mode `600`) with only these keys:
+
+```text
+ANTHROPIC_BASE_URL=https://api.frenzyapis.com
+ANTHROPIC_AUTH_TOKEN=<your-token>
+CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+CLAUDE_CODE_ATTRIBUTION_HEADER=0
+```
+
+The wrapper loads this file only for that profile and enables the explicit
+provider-environment override gate for that run. The file is ignored by Git
+and must never be committed.
+
 Switch accounts:
 
 ```bash

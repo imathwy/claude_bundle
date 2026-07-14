@@ -419,6 +419,31 @@ override_env_lines() {
   }'
 }
 
+load_profile_env() {
+  local home="$1" env_file line key value
+  env_file="$home/.claude/profile.env"
+  [ -e "$env_file" ] || return 0
+  [ -f "$env_file" ] && [ ! -L "$env_file" ] || die "profile API env file must be a regular file: $env_file"
+  chmod 600 "$env_file" 2>/dev/null || true
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in
+      ""|[[:space:]]*|\#*|[[:space:]]\#*) continue ;;
+    esac
+    if [[ "$line" =~ ^(ANTHROPIC_BASE_URL|ANTHROPIC_AUTH_TOKEN|CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC|CLAUDE_CODE_ATTRIBUTION_HEADER)=(.*)$ ]]; then
+      key="${BASH_REMATCH[1]}"
+      value="${BASH_REMATCH[2]}"
+      case "$value" in
+        \"*\") value="${value:1:${#value}-2}" ;;
+        \'*\') value="${value:1:${#value}-2}" ;;
+      esac
+      export "$key=$value"
+    else
+      die "invalid profile API env line in $env_file (allowed keys: ANTHROPIC_BASE_URL, ANTHROPIC_AUTH_TOKEN, CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC, CLAUDE_CODE_ATTRIBUTION_HEADER)"
+    fi
+  done < "$env_file"
+  export CLAUDE_ALLOW_ENV_OVERRIDES=1
+}
+
 require_safe_env() {
   if [ "${CLAUDE_ALLOW_PROXY:-0}" != "1" ] && proxy_env_lines | grep -q .; then
     proxy_env_lines | sed -E 's#://[^:@/]+:[^@/]+@#://<redacted>@#' >&2
@@ -518,6 +543,7 @@ run_claude() {
   shift
   launcher="$(resolve_launcher)"
   tz="${CLAUDE_TZ:-$DEFAULT_TZ}"
+  load_profile_env "$home"
   require_safe_env
 
   ensure_profile_scaffold "$home"

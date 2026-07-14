@@ -21,6 +21,7 @@ Current safety gates:
 - `CLAUDE_REAL_BIN` cannot point outside the bundle unless `CLAUDE_ALLOW_EXTERNAL_RUNTIME=1` is set explicitly.
 - Real proxy variables are refused by default: `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`, and common prefixed forms such as `GLOBAL_AGENT_HTTP_PROXY`.
 - Claude/Anthropic/provider environment overrides are refused by default, including `ANTHROPIC_*`, `CLAUDE_*`, `AWS_*`, `BEDROCK_*`, `VERTEX_*`, and `GOOGLE_APPLICATION_CREDENTIALS`.
+- A profile-local `.claude/profile.env` may contain only the four documented Anthropic-compatible API keys; it is mode `600`, ignored by Git, and enables provider overrides only when that profile is run.
 - Claude runs with `TZ=JST-9` by default.
 - The bundled Claude runtime has a SHA-256 sidecar file and `doctor` verifies it.
 - If the runtime binary is absent after a Git clone, `doctor` reassembles it from tracked split parts and checks the SHA-256 before use.
