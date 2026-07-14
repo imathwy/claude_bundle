@@ -31,8 +31,12 @@ For a profile using an Anthropic-compatible API endpoint, create
 ```text
 ANTHROPIC_BASE_URL=https://api.frenzyapis.com
 ANTHROPIC_AUTH_TOKEN=<your-token>
+ANTHROPIC_MODEL=claude-fable-5
+ANTHROPIC_DEFAULT_FABLE_MODEL=claude-fable-5
+ANTHROPIC_DEFAULT_OPUS_MODEL=claude-opus-4-8
 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
 CLAUDE_CODE_ATTRIBUTION_HEADER=0
+CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1
 ```
 
 The wrapper loads this file only for that profile and enables the explicit
