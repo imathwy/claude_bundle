@@ -14,5 +14,15 @@ backups/*
 !backups/.keep
 
 # Reassembled runtime is generated from tracked split parts.
-runtime/claude/versions/2.1.201
+runtime/claude/versions/*
+!runtime/claude/versions/*.sha256
+!runtime/claude/versions/*.parts/
+!runtime/claude/versions/*.parts/**
 runtime/claude/versions/*.tmp.*
+
+# Workspace-local temporary, build and tool-cache data.
+.work/
+
+# Python bytecode from local tooling.
+__pycache__/
+*.pyc

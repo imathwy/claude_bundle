@@ -22,6 +22,7 @@ RUNTIME_ROOT="$BUNDLE_ROOT/runtime/claude"
 RUNTIME_CURRENT="$RUNTIME_ROOT/current"
 SHARED_CLAUDE_ROOT="${CLAUDE_SHARED_ROOT:-$BUNDLE_ROOT/shared/claude}"
 DEFAULT_TZ="JST-9"
+declare -A PROFILE_ENV_KEYS=()
 
 usage() {
   cat <<'USAGE'
@@ -86,52 +87,187 @@ path_under() {
 }
 
 ensure_root() {
+  local path
+  for path in "$PROFILES_ROOT" "$PROFILES_ROOT/default" "$BUNDLE_ROOT/backups" "$RUNTIME_ROOT" "$RUNTIME_ROOT/versions" "$SHARED_CLAUDE_ROOT"; do
+    [ ! -L "$path" ] || die "state root must not be a symlink: $path"
+    [ ! -e "$path" ] || [ -d "$path" ] || die "state root is not a directory: $path"
+  done
+  if [ -e "$ACTIVE_LINK" ] && [ ! -L "$ACTIVE_LINK" ]; then
+    die "active profile entry must be a symlink: $ACTIVE_LINK"
+  fi
   mkdir -p "$PROFILES_ROOT/default" "$BUNDLE_ROOT/backups" "$RUNTIME_ROOT/versions" "$SHARED_CLAUDE_ROOT"
   chmod 700 "$BUNDLE_ROOT" "$BIN_DIR" "$PROFILES_ROOT" "$PROFILES_ROOT/default" "$BUNDLE_ROOT/backups" "$BUNDLE_ROOT/runtime" "$RUNTIME_ROOT" "$RUNTIME_ROOT/versions" "$BUNDLE_ROOT/shared" "$SHARED_CLAUDE_ROOT" 2>/dev/null || true
   if [ ! -e "$ACTIVE_LINK" ] && [ ! -L "$ACTIVE_LINK" ]; then
-    (cd "$PROFILES_ROOT" && ln -sfn default current)
+    set_active_link default
   fi
 }
 
-ensure_runtime_available() {
-  local runtime_path parts_dir part_manifest tmp expected actual
-  runtime_path="$(resolve_path "$RUNTIME_CURRENT")"
-  if [ -x "$runtime_path" ]; then
+set_active_link() {
+  local name="$1" parent target temporary
+  parent="$(dirname "$ACTIVE_LINK")"
+  [ ! -e "$ACTIVE_LINK" ] || [ -L "$ACTIVE_LINK" ] || die "active profile entry is not a symlink"
+  mkdir -p "$parent"
+  target="$(relative_to_dir "$parent" "$PROFILES_ROOT/$name")" || return 1
+  temporary="$ACTIVE_LINK.next.$$"
+  [ ! -e "$temporary" ] && [ ! -L "$temporary" ] || die "active profile staging entry already exists"
+  ln -s -- "$target" "$temporary" || die "cannot stage active profile link"
+  if ! mv -Tf -- "$temporary" "$ACTIVE_LINK"; then
+    rm -f -- "$temporary"
+    die "cannot change active profile link"
+  fi
+}
+
+# ensure_runtime_available provided by runtime helpers below
+
+# GNU/Linux runtime helpers. All checks use explicit failure propagation because
+# these functions are also called from command substitutions / conditional lists.
+verify_runtime_hash() {
+  local runtime="$1" required="${2:-1}" actual_file="${3:-$1}"
+  local sidecar="$runtime.sha256" line expected actual recorded
+  local -a records=()
+  command -v sha256sum >/dev/null 2>&1 || die "sha256sum is required to verify the Claude runtime"
+  [ -f "$actual_file" ] || die "Claude runtime is not a regular file: $actual_file"
+  if [ ! -e "$sidecar" ] && [ ! -L "$sidecar" ]; then
+    [ "$required" = 0 ] && return 0
+    die "runtime hash is missing: $sidecar"
+  fi
+  [ -f "$sidecar" ] && [ ! -L "$sidecar" ] || die "runtime hash must be a regular non-symlink file: $sidecar"
+  if path_under "$runtime" "$RUNTIME_ROOT"; then
+    path_under "$sidecar" "$RUNTIME_ROOT" || die "runtime hash escapes runtime root: $sidecar"
+  fi
+  mapfile -t records < "$sidecar" || die "cannot read runtime hash: $sidecar"
+  [ "${#records[@]}" -eq 1 ] || die "runtime hash must contain exactly one entry: $sidecar"
+  line="${records[0]}"
+  [[ "$line" =~ ^([[:xdigit:]]{64})[[:space:]][[:space:]*](.+)$ ]] || die "invalid runtime hash entry: $sidecar"
+  expected="${BASH_REMATCH[1],,}"
+  recorded="${BASH_REMATCH[2]}"
+  [ "$recorded" = "$(basename "$runtime")" ] || die "runtime hash names a different file: $sidecar"
+  actual="$(sha256sum -- "$actual_file")" || die "cannot hash Claude runtime: $actual_file"
+  actual="${actual%% *}"
+  [ "$actual" = "$expected" ] || die "Claude runtime hash mismatch: $runtime"
+}
+
+ensure_runtime_available() (
+  local requested="${1:-$RUNTIME_CURRENT}" runtime_path parts_dir manifest lock_dir lock_path tmp=""
+  local line name expected actual part key
+  local -a parts=() records=()
+  local -A listed=()
+  runtime_path="$(resolve_path "$requested")" || die "cannot resolve bundled Claude runtime: $requested"
+  path_under "$runtime_path" "$RUNTIME_ROOT" || die "bundled runtime symlink escapes runtime root: $runtime_path"
+  path_under "$runtime_path.sha256" "$RUNTIME_ROOT" || die "runtime hash escapes runtime root"
+  if [ -f "$runtime_path" ]; then
+    verify_runtime_hash "$runtime_path" 1 || exit 1
+    [ -x "$runtime_path" ] || die "bundled Claude runtime is not executable: $runtime_path"
     return 0
   fi
-
+  [ ! -e "$runtime_path" ] || die "bundled Claude runtime is not a regular file: $runtime_path"
   parts_dir="$runtime_path.parts"
-  [ -d "$parts_dir" ] || return 0
-
-  part_manifest="$parts_dir/MANIFEST.sha256"
-  if [ -f "$part_manifest" ] && command -v sha256sum >/dev/null 2>&1; then
-    (cd "$parts_dir" && sha256sum -c MANIFEST.sha256 >/dev/null)
+  path_under "$parts_dir" "$RUNTIME_ROOT" || die "runtime parts escape runtime root"
+  [ -d "$parts_dir" ] || die "bundled Claude runtime and parts are missing: $runtime_path"
+  manifest="$parts_dir/MANIFEST.sha256"
+  path_under "$manifest" "$RUNTIME_ROOT" || die "runtime part manifest escapes runtime root"
+  [ -f "$manifest" ] && [ ! -L "$manifest" ] || die "runtime parts require a regular MANIFEST.sha256"
+  [ -f "$runtime_path.sha256" ] && [ ! -L "$runtime_path.sha256" ] || die "runtime parts require a regular final hash sidecar"
+  command -v flock >/dev/null 2>&1 || die "flock is required to reassemble the Claude runtime"
+  lock_dir="$BUNDLE_ROOT/.work/runtime-locks"
+  path_under "$lock_dir" "$BUNDLE_ROOT" || die "runtime lock directory escapes bundle root"
+  mkdir -p "$lock_dir" || die "cannot create runtime lock directory"
+  chmod 700 "$lock_dir" || die "cannot secure runtime lock directory"
+  key="$(printf '%s' "$runtime_path" | sha256sum)" || die "cannot derive runtime lock key"
+  lock_path="$lock_dir/${key%% *}.lock"
+  [ ! -L "$lock_path" ] || die "runtime lock is a symlink"
+  exec 9>"$lock_path" || die "cannot open runtime lock"
+  flock -x 9 || die "cannot acquire runtime lock"
+  # Another launcher may have completed the same reassembly while we waited.
+  if [ -f "$runtime_path" ]; then
+    verify_runtime_hash "$runtime_path" 1 || exit 1
+    [ -x "$runtime_path" ] || die "bundled Claude runtime is not executable: $runtime_path"
+    return 0
   fi
+  [ ! -e "$runtime_path" ] && [ ! -L "$runtime_path" ] || die "runtime destination changed during reassembly"
+  shopt -s nullglob
+  parts=("$parts_dir"/part-*)
+  [ "${#parts[@]}" -gt 0 ] || die "no runtime parts found: $parts_dir"
+  mapfile -t records < "$manifest" || die "cannot read runtime part manifest"
+  for line in "${records[@]}"; do
+    [[ "$line" =~ ^([[:xdigit:]]{64})[[:space:]][[:space:]*](part-[0-9]{2,})$ ]] || die "invalid runtime part manifest entry"
+    expected="${BASH_REMATCH[1],,}"; name="${BASH_REMATCH[2]}"
+    [ -z "${listed[$name]+yes}" ] || die "duplicate runtime part manifest entry: $name"
+    listed["$name"]="$expected"
+  done
+  [ "${#listed[@]}" -eq "${#parts[@]}" ] || die "runtime part manifest does not cover exactly the available parts"
+  for part in "${parts[@]}"; do
+    name="${part##*/}"
+    [[ "$name" =~ ^part-[0-9]{2,}$ ]] || die "invalid runtime part filename: $name"
+    [ -f "$part" ] && [ ! -L "$part" ] || die "runtime part is not a regular non-symlink file: $name"
+    path_under "$part" "$RUNTIME_ROOT" || die "runtime part escapes runtime root: $name"
+    [ -n "${listed[$name]+yes}" ] || die "runtime part is absent from manifest: $name"
+    actual="$(sha256sum -- "$part")" || die "cannot hash runtime part: $name"
+    [ "${actual%% *}" = "${listed[$name]}" ] || die "runtime part hash mismatch: $name"
+  done
+  # The complete binary hash validates ordering and detects parts changed after
+  # their individual hashes. Stage next to the target for atomic replacement.
+  tmp="$(mktemp "$runtime_path.tmp.XXXXXX")" || die "cannot stage Claude runtime"
+  trap 'if [ -n "$tmp" ]; then rm -f -- "$tmp"; fi' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  LC_ALL=C cat -- "${parts[@]}" > "$tmp" || die "cannot concatenate Claude runtime parts"
+  verify_runtime_hash "$runtime_path" 1 "$tmp" || exit 1
+  chmod 700 "$tmp" || die "cannot make Claude runtime executable"
+  mv -f -- "$tmp" "$runtime_path" || die "cannot install Claude runtime"
+  tmp=""
+)
 
-  if ! compgen -G "$parts_dir/part-*" >/dev/null; then
-    die "runtime is missing and no runtime parts were found under $parts_dir"
-  fi
-
-  tmp="$runtime_path.tmp.$$"
-  rm -f "$tmp"
-  cat "$parts_dir"/part-* > "$tmp"
-  chmod 700 "$tmp" 2>/dev/null || true
-
-  if [ -f "$runtime_path.sha256" ] && command -v sha256sum >/dev/null 2>&1; then
-    expected="$(awk '{print $1}' "$runtime_path.sha256")"
-    actual="$(sha256sum "$tmp" | awk '{print $1}')"
-    if [ "$expected" != "$actual" ]; then
-      rm -f "$tmp"
-      die "reassembled Claude runtime hash mismatch"
+resolve_launcher() {
+  local candidate sidecar version
+  local -a versions=()
+  if [ -n "${CLAUDE_REAL_BIN:-}" ]; then
+    candidate="$(resolve_path "$CLAUDE_REAL_BIN")" || die "cannot resolve CLAUDE_REAL_BIN"
+    if path_under "$candidate" "$RUNTIME_ROOT"; then
+      ensure_runtime_available "$candidate" || return 1
+    else
+      [ "${CLAUDE_ALLOW_EXTERNAL_RUNTIME:-0}" = 1 ] || die "CLAUDE_REAL_BIN points outside this bundle: $candidate"
+      [ -f "$candidate" ] && [ -x "$candidate" ] || die "CLAUDE_REAL_BIN is not executable: $candidate"
+      verify_runtime_hash "$candidate" 0 || return 1
     fi
+    printf '%s\n' "$candidate"
+    return 0
   fi
+  if [ -e "$RUNTIME_CURRENT" ] || [ -L "$RUNTIME_CURRENT" ]; then
+    candidate="$(resolve_path "$RUNTIME_CURRENT")" || die "cannot resolve bundled runtime link"
+  else
+    # Fallback only considers version-named releases with a hash sidecar, never
+    # an executable temporary/lock file or an unrecorded arbitrary executable.
+    while IFS= read -r sidecar; do
+      version="${sidecar##*/}"; version="${version%.sha256}"
+      [[ "$version" =~ ^[0-9]+(\.[0-9]+)+$ ]] || continue
+      [ -f "$RUNTIME_ROOT/versions/$version" ] || [ -d "$RUNTIME_ROOT/versions/$version.parts" ] || continue
+      versions+=("$version")
+    done < <(find "$RUNTIME_ROOT/versions" -maxdepth 1 -type f -name '*.sha256' -print 2>/dev/null)
+    [ "${#versions[@]}" -gt 0 ] || die "cannot find a recorded bundled Claude runtime under $RUNTIME_ROOT"
+    version="$(printf '%s\n' "${versions[@]}" | LC_ALL=C sort -V | tail -n 1)" || return 1
+    candidate="$RUNTIME_ROOT/versions/$version"
+  fi
+  ensure_runtime_available "$candidate" || return 1
+  candidate="$(resolve_path "$candidate")" || return 1
+  printf '%s\n' "$candidate"
+}
 
-  mv -f "$tmp" "$runtime_path"
+ensure_profile_launcher() {
+  local profile_dir="$1" launcher link link_dir rel
+  launcher="${2:-}"
+  [ -n "$launcher" ] || launcher="$(resolve_launcher)" || return 1
+  link="$profile_dir/.local/bin/claude"
+  link_dir="$(dirname "$link")"
+  mkdir -p "$link_dir" || die "cannot create profile launcher directory"
+  rel="$(relative_to_dir "$link_dir" "$launcher")" || return 1
+  ln -sfn -- "$rel" "$link" || die "cannot update profile launcher"
+  chmod 700 "$link_dir" || die "cannot secure profile launcher directory"
 }
 
 valid_name() {
   case "${1:-}" in
-    ""|*/*|.*|*..*) return 1 ;;
+    ""|current|*/*|.*|*..*) return 1 ;;
   esac
   [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]
 }
@@ -139,6 +275,7 @@ valid_name() {
 require_name() {
   local name="${1:-}"
   valid_name "$name" || die "invalid profile name: ${name:-<empty>}"
+  [ "$(profile_entry "$name")" != "$ACTIVE_LINK" ] || die "profile name is reserved for the active link"
 }
 
 profile_entry() {
@@ -148,6 +285,7 @@ profile_entry() {
 
 profile_home() {
   local name="$1" entry resolved
+  if [ "$name" = current ]; then active_home; return; fi
   require_name "$name"
   entry="$(profile_entry "$name")"
   [ -d "$entry" ] || die "unknown profile: $name"
@@ -185,21 +323,28 @@ secure_profile_perms() {
 }
 
 ensure_lean_mcp_config() {
-  local home="$1" config launcher
-  config="$home/.claude.json"
-  if [ -f "$config" ] && grep -q '"lean-lsp"' "$config"; then
-    chmod 600 "$config" 2>/dev/null || true
-    return 0
+  local profile_dir="$1" config launcher
+  config="$profile_dir/.claude.json"
+  command -v python3 >/dev/null 2>&1 || die "python3 is required for safe profile configuration and migration"
+  if [ -f "$config" ]; then
+    if python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if isinstance(d.get("mcpServers",{}).get("lean-lsp"),dict) else 1)' "$config" 2>/dev/null; then
+      chmod 600 "$config"
+      return 0
+    fi
+    python3 -c 'import json,sys; assert isinstance(json.load(open(sys.argv[1])),dict)' "$config" 2>/dev/null || die "profile config is not a valid JSON object; preserve and repair it before startup"
   fi
-  launcher="$(resolve_launcher)"
-  HOME="$home" "$launcher" mcp add --scope user lean-lsp -- uvx lean-lsp-mcp >/dev/null || \
-    die "failed to install Lean MCP in profile: $home"
+  launcher="$(resolve_launcher)" || return 1
+  require_safe_env
+  mkdir -p "$profile_dir/.cache/tmp"
+  (configure_profile_environment "$profile_dir"; "$launcher" mcp add --scope user lean-lsp -- uvx lean-lsp-mcp >/dev/null) || die "failed to install Lean MCP in profile: $profile_dir"
   [ -f "$config" ] || die "Claude did not write profile config: $config"
-  chmod 600 "$config" 2>/dev/null || true
+  chmod 600 "$config"
 }
 
 ensure_profile_scaffold() {
   local home="$1"
+  reject_escaping_symlinks "$home"
+  reject_shared_symlinks
   mkdir -p "$home/.claude" "$home/.config" "$home/.cache" "$home/.local/share" "$home/.local/bin"
   chmod 700 "$home" "$home/.claude" "$home/.config" "$home/.cache" "$home/.local" "$home/.local/share" "$home/.local/bin" 2>/dev/null || true
   [ -f "$home/.claude.json" ] && chmod 600 "$home/.claude.json" 2>/dev/null || true
@@ -217,69 +362,13 @@ ensure_shared_state() {
   chmod 600 "$SHARED_CLAUDE_ROOT/history.jsonl" 2>/dev/null || true
 }
 
-link_shared_dir() {
-  local home="$1" name="$2" profile_path target rel
-  profile_path="$home/.claude/$name"
-  target="$SHARED_CLAUDE_ROOT/$name"
-  mkdir -p "$target"
-
-  if [ -L "$profile_path" ]; then
-    if path_under "$(resolve_path "$profile_path")" "$SHARED_CLAUDE_ROOT"; then
-      return 0
-    fi
-    die "refusing to replace external symlink: $profile_path -> $(resolve_path "$profile_path")"
-  fi
-
-  if [ -e "$profile_path" ]; then
-    [ -d "$profile_path" ] || die "cannot share non-directory path: $profile_path"
-    if find "$profile_path" -mindepth 1 -print -quit 2>/dev/null | grep -q .; then
-      if command -v rsync >/dev/null 2>&1; then
-        rsync -a "$profile_path"/ "$target"/
-      else
-        (cd "$profile_path" && tar -cf - .) | (cd "$target" && tar -xf -)
-      fi
-    fi
-    rm -rf "$profile_path"
-  fi
-
-  rel="$(relative_to_dir "$(dirname "$profile_path")" "$target")"
-  ln -sfn "$rel" "$profile_path"
-}
-
-link_shared_file() {
-  local home="$1" name="$2" profile_path target rel
-  profile_path="$home/.claude/$name"
-  target="$SHARED_CLAUDE_ROOT/$name"
-  touch "$target"
-
-  if [ -L "$profile_path" ]; then
-    if path_under "$(resolve_path "$profile_path")" "$SHARED_CLAUDE_ROOT"; then
-      return 0
-    fi
-    die "refusing to replace external symlink: $profile_path -> $(resolve_path "$profile_path")"
-  fi
-
-  if [ -e "$profile_path" ]; then
-    [ -f "$profile_path" ] || die "cannot share non-file path: $profile_path"
-    if [ -s "$profile_path" ]; then
-      cat "$profile_path" >> "$target"
-    fi
-    rm -f "$profile_path"
-  fi
-
-  rel="$(relative_to_dir "$(dirname "$profile_path")" "$target")"
-  ln -sfn "$rel" "$profile_path"
-  chmod 600 "$target" 2>/dev/null || true
-}
-
 ensure_shared_conversations() {
-  local home="$1" name
-  ensure_profile_scaffold "$home"
-  ensure_shared_state
-  for name in projects sessions tasks file-history session-env shell-snapshots downloads; do
-    link_shared_dir "$home" "$name"
-  done
-  link_shared_file "$home" history.jsonl
+  local profile_dir="$1"
+  reject_escaping_symlinks "$profile_dir"
+  reject_shared_symlinks
+  command -v python3 >/dev/null 2>&1 || die "python3 is required for safe conversation migration"
+  python3 "$BIN_DIR/../lib/shared_state.py" "$profile_dir" "$SHARED_CLAUDE_ROOT" || return 1
+  ensure_profile_scaffold "$profile_dir"
 }
 
 relative_to_dir() {
@@ -291,27 +380,21 @@ relative_to_dir() {
   fi
 }
 
-ensure_profile_launcher() {
-  local home="$1" link link_dir rel
-  link="$home/.local/bin/claude"
-  link_dir="$(dirname "$link")"
-  mkdir -p "$link_dir"
-  ensure_runtime_available
-  [ -x "$RUNTIME_CURRENT" ] || die "bundled Claude runtime is missing or not executable: $RUNTIME_CURRENT"
-  rel="$(relative_to_dir "$link_dir" "$RUNTIME_CURRENT")"
-  ln -sfn "$rel" "$link"
-  chmod 700 "$link_dir" 2>/dev/null || true
-}
+# ensure_profile_launcher provided by runtime helpers below
 
 profile_symlink_target_allowed() {
   local root="$1" link="$2" target="$3" rel
   if [ "$link" = "$root/.local/bin/claude" ] && path_under "$target" "$RUNTIME_ROOT"; then
     return 0
   fi
+  if [ "$link" = "$root/.local/bin/claude" ] && [ "${CLAUDE_ALLOW_EXTERNAL_RUNTIME:-0}" = 1 ] && [ -n "${CLAUDE_REAL_BIN:-}" ] && [ "$target" = "$(resolve_path "$CLAUDE_REAL_BIN")" ]; then
+    return 0
+  fi
   rel="${link#$root/.claude/}"
   case "$rel" in
     projects|sessions|tasks|file-history|session-env|shell-snapshots|downloads|history.jsonl)
-      path_under "$target" "$SHARED_CLAUDE_ROOT" && return 0
+      [ "$target" = "$(resolve_path "$SHARED_CLAUDE_ROOT/$rel")" ] && return 0
+      return 1
       ;;
   esac
   if uv_cache_python_link_allowed "$root" "$link" "$target"; then
@@ -330,7 +413,7 @@ lean_toolchain_link_allowed() {
     .local/bin/lean|.local/bin/lake|.local/bin/elan) ;;
     *) return 1 ;;
   esac
-  elan_root="$(resolve_path "${ELAN_HOME:-/volume/math/users/zcwang/.elan}")"
+  elan_root="$(resolve_path "${ELAN_HOME:-${HOME:-}/.elan}")"
   path_under "$target" "$elan_root/toolchains" || path_under "$target" "$elan_root/bin" || return 1
   name="$(basename "$target")"
   case "$rel" in
@@ -399,55 +482,69 @@ reject_escaping_symlinks() {
 }
 
 reject_shared_symlinks() {
-  check_escaping_symlinks "$SHARED_CLAUDE_ROOT" || die "shared Claude state contains symlinks that point outside shared root"
+  local link target name
+  [ ! -L "$SHARED_CLAUDE_ROOT" ] || die "shared Claude root must not be a symlink"
+  for name in projects sessions tasks file-history session-env shell-snapshots downloads history.jsonl; do
+    [ ! -L "$SHARED_CLAUDE_ROOT/$name" ] || die "shared Claude entry must not be a symlink: $name"
+  done
+  [ -d "$SHARED_CLAUDE_ROOT" ] || return 0
+  while IFS= read -r -d '' link; do
+    target="$(resolve_path "$link")" || die "invalid shared symlink"
+    path_under "$target" "$SHARED_CLAUDE_ROOT" || die "shared Claude state contains an escaping symlink"
+  done < <(find "$SHARED_CLAUDE_ROOT" -xdev -type l -print0)
 }
 
 proxy_env_lines() {
   env | awk -F= '{
     name=$1
     lname=tolower(name)
-    if (lname ~ /^(http_proxy|https_proxy|all_proxy|no_proxy|proxy)$/ || lname ~ /(^|_)(http_proxy|https_proxy|all_proxy|no_proxy)$/) print name"="substr($0, length($1)+2)
+    if (lname ~ /^(http_proxy|https_proxy|all_proxy|no_proxy|proxy)$/ || lname ~ /(^|_)(http_proxy|https_proxy|all_proxy|no_proxy)$/) print name"=<set>"
   }'
 }
 
 override_env_lines() {
-  env | awk -F= '{
+  local key allowed=" "
+  for key in "${!PROFILE_ENV_KEYS[@]}"; do allowed+="$key "; done
+  env | awk -F= -v allowed="$allowed" '{
     name=$1
+    if (index(allowed, " "name" ")) next
     uname=toupper(name)
-    if (uname ~ /^CLAUDE_(BUNDLE_ROOT|PROFILES_ROOT|ACTIVE_PROFILE_LINK|REAL_BIN|TZ|ALLOW_PROXY|ALLOW_EXTERNAL_RUNTIME|ALLOW_ENV_OVERRIDES)$/) next
+    if (uname ~ /^CLAUDE_(BUNDLE_ROOT|PROFILES_ROOT|ACTIVE_PROFILE_LINK|SHARED_ROOT|REAL_BIN|TZ|ALLOW_PROXY|ALLOW_EXTERNAL_RUNTIME|ALLOW_ENV_OVERRIDES)$/) next
     if (uname ~ /^(ANTHROPIC_|CLAUDE_|CLAUDECODE_|BEDROCK_|VERTEX_|GOOGLE_APPLICATION_CREDENTIALS$|GOOGLE_CLOUD_|AWS_)/) print name"=<set>"
   }'
 }
 
 load_profile_env() {
-  local home="$1" env_file line key value
-  env_file="$home/.claude/profile.env"
+  local profile_dir="$1" env_file line key value
+  PROFILE_ENV_KEYS=()
+  env_file="$profile_dir/.claude/profile.env"
   [ -e "$env_file" ] || return 0
   [ -f "$env_file" ] && [ ! -L "$env_file" ] || die "profile API env file must be a regular file: $env_file"
   chmod 600 "$env_file" 2>/dev/null || true
   while IFS= read -r line || [ -n "$line" ]; do
-    case "$line" in
-      ""|[[:space:]]*|\#*|[[:space:]]\#*) continue ;;
-    esac
-    if [[ "$line" =~ ^(ANTHROPIC_BASE_URL|ANTHROPIC_AUTH_TOKEN|ANTHROPIC_MODEL|ANTHROPIC_DEFAULT_FABLE_MODEL|ANTHROPIC_DEFAULT_OPUS_MODEL|CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC|CLAUDE_CODE_ATTRIBUTION_HEADER|CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY)=(.*)$ ]]; then
+    line="${line%$'\r'}"
+    line="${line#"${line%%[![:space:]]*}"}"
+    line="${line%"${line##*[![:space:]]}"}"
+    case "$line" in ""|\#*) continue ;; esac
+    if [[ "$line" =~ ^(ANTHROPIC_BASE_URL|ANTHROPIC_AUTH_TOKEN|ANTHROPIC_API_KEY|CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS|ANTHROPIC_MODEL|ANTHROPIC_DEFAULT_FABLE_MODEL|ANTHROPIC_DEFAULT_OPUS_MODEL|CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC|CLAUDE_CODE_ATTRIBUTION_HEADER|CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY)[[:space:]]*=[[:space:]]*(.*)$ ]]; then
       key="${BASH_REMATCH[1]}"
       value="${BASH_REMATCH[2]}"
       case "$value" in
         \"*\") value="${value:1:${#value}-2}" ;;
         \'*\') value="${value:1:${#value}-2}" ;;
       esac
+      PROFILE_ENV_KEYS["$key"]=1
       [ "$key" = ANTHROPIC_AUTH_TOKEN ] && [ -z "$value" ] && continue
       export "$key=$value"
     else
-      die "invalid profile API env line in $env_file (allowed keys: ANTHROPIC_BASE_URL, ANTHROPIC_AUTH_TOKEN, ANTHROPIC_MODEL, ANTHROPIC_DEFAULT_FABLE_MODEL, ANTHROPIC_DEFAULT_OPUS_MODEL, CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC, CLAUDE_CODE_ATTRIBUTION_HEADER, CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY)"
+      die "invalid profile API env line in $env_file (allowed keys: ANTHROPIC_BASE_URL, ANTHROPIC_AUTH_TOKEN, ANTHROPIC_API_KEY, CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS, ANTHROPIC_MODEL, ANTHROPIC_DEFAULT_FABLE_MODEL, ANTHROPIC_DEFAULT_OPUS_MODEL, CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC, CLAUDE_CODE_ATTRIBUTION_HEADER, CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY)"
     fi
   done < "$env_file"
-  export CLAUDE_ALLOW_ENV_OVERRIDES=1
 }
 
 require_safe_env() {
   if [ "${CLAUDE_ALLOW_PROXY:-0}" != "1" ] && proxy_env_lines | grep -q .; then
-    proxy_env_lines | sed -E 's#://[^:@/]+:[^@/]+@#://<redacted>@#' >&2
+    proxy_env_lines >&2
     die "proxy environment variables detected; unset them or set CLAUDE_ALLOW_PROXY=1 explicitly"
   fi
 
@@ -457,72 +554,64 @@ require_safe_env() {
   fi
 }
 
-resolve_launcher() {
-  local candidate
-
-  ensure_runtime_available
-  if [ -n "${CLAUDE_REAL_BIN:-}" ]; then
-    [ -x "$CLAUDE_REAL_BIN" ] || die "CLAUDE_REAL_BIN is not executable: $CLAUDE_REAL_BIN"
-    candidate="$(resolve_path "$CLAUDE_REAL_BIN")"
-    if ! path_under "$candidate" "$RUNTIME_ROOT" && [ "${CLAUDE_ALLOW_EXTERNAL_RUNTIME:-0}" != "1" ]; then
-      die "CLAUDE_REAL_BIN points outside this bundle: $candidate"
-    fi
-    printf '%s\n' "$candidate"
-    return
-  fi
-
-  if [ -x "$RUNTIME_CURRENT" ]; then
-    candidate="$(resolve_path "$RUNTIME_CURRENT")"
-    path_under "$candidate" "$RUNTIME_ROOT" || die "bundled runtime symlink escapes runtime root: $candidate"
-    printf '%s\n' "$candidate"
-    return
-  fi
-
-  candidate="$(find "$RUNTIME_ROOT/versions" -maxdepth 1 -type f -perm -111 -print 2>/dev/null | sort -V | tail -n 1 || true)"
-  [ -n "$candidate" ] || die "cannot find bundled Claude runtime under $RUNTIME_ROOT"
-  candidate="$(resolve_path "$candidate")"
-  path_under "$candidate" "$RUNTIME_ROOT" || die "bundled runtime escapes runtime root: $candidate"
-  printf '%s\n' "$candidate"
-}
+# resolve_launcher provided by runtime helpers below
 
 init_profile() {
   local name="$1" home
   require_name "$name"
+  require_safe_env
+  resolve_launcher >/dev/null || return 1
   ensure_root
   home="$(profile_entry "$name")"
-  [ ! -e "$home" ] || die "profile already exists: $name"
-  ensure_profile_scaffold "$home"
-  ensure_shared_conversations "$home"
+  [ ! -e "$home" ] && [ ! -L "$home" ] || die "profile already exists: $name"
+  ensure_shared_conversations "$home" || return 1
   ensure_profile_launcher "$home"
   secure_profile_perms "$home"
   note "created empty profile: $name"
   note "start it with: $BIN_DIR/claude-profile run $name"
 }
 
+reject_import_symlinks() {
+  local source_root link target relative
+  source_root="$(resolve_path "$1")" || return 1
+  while IFS= read -r -d '' link; do
+    relative="${link#$source_root/}"
+    case "$relative" in
+      .local/bin/claude|.local/share/claude/versions|.local/share/claude/versions/*|.elan|.elan/*) continue ;;
+    esac
+    target="$(resolve_path "$link")" || die "invalid import symlink"
+    profile_symlink_target_allowed "$source_root" "$link" "$target" || die "import source contains an escaping symlink"
+  done < <(find "$source_root" -xdev -type l -print0)
+}
+
 import_profile() {
   local name="$1" src="$2" home
   require_name "$name"
   [ -d "$src" ] || die "source claude-home is not a directory: $src"
+  require_safe_env
+  resolve_launcher >/dev/null || return 1
+  reject_import_symlinks "$src"
+  reject_shared_symlinks
   ensure_root
   home="$(profile_entry "$name")"
-  [ ! -e "$home" ] || die "profile already exists: $name"
+  [ ! -e "$home" ] && [ ! -L "$home" ] || die "profile already exists: $name"
   mkdir -p "$home"
   chmod 700 "$home" 2>/dev/null || true
 
   if command -v rsync >/dev/null 2>&1; then
     rsync -a \
       --exclude='.local/bin/claude' \
-      --exclude='.local/share/claude/versions/' \
-      --exclude='.elan/' \
+      --exclude='.local/share/claude/versions' \
+      --exclude='.elan' \
       "$src"/ "$home"/
   else
     (cd "$src" && tar --exclude='./.local/bin/claude' --exclude='./.local/share/claude/versions' --exclude='./.elan' -cf - .) |
       (cd "$home" && tar -xf -)
   fi
 
+  reject_escaping_symlinks "$home"
   rm -f "$home/.local/bin/claude" 2>/dev/null || true
-  ensure_profile_scaffold "$home"
-  ensure_shared_conversations "$home"
+  ensure_shared_conversations "$home" || return 1
   ensure_profile_launcher "$home"
   reject_escaping_symlinks "$home"
   reject_shared_symlinks
@@ -532,44 +621,47 @@ import_profile() {
 
 switch_profile() {
   local name="$1"
+  if [ "$name" = current ]; then active_home >/dev/null; return; fi
   profile_home "$name" >/dev/null
   ensure_root
-  (cd "$PROFILES_ROOT" && ln -sfn "$name" current)
+  set_active_link "$name"
   note "active profile: $name"
   note "home: $(profile_home "$name")"
 }
 
+configure_profile_environment() {
+  local profile_dir="$1" original_account_home="${HOME:-}"
+  mkdir -p "$profile_dir/.cache/tmp"
+  chmod 700 "$profile_dir/.cache/tmp"
+  export TMPDIR="$profile_dir/.cache/tmp" TMP="$profile_dir/.cache/tmp" TEMP="$profile_dir/.cache/tmp"
+  export HOME="$profile_dir"
+  export XDG_CONFIG_HOME="$profile_dir/.config" XDG_CACHE_HOME="$profile_dir/.cache" XDG_DATA_HOME="$profile_dir/.local/share"
+  export TZ="${CLAUDE_TZ:-$DEFAULT_TZ}"
+  export DISABLE_AUTOUPDATER=1 DISABLE_UPDATES=1
+  export CLAUDE_CODE_PACKAGE_MANAGER_AUTO_UPDATE=0 CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL=1 CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL=1
+  export PATH="$BIN_DIR:$profile_dir/.local/bin:${original_account_home:+$original_account_home/.local/bin:}$PATH"
+}
+
 run_claude() {
-  local home="$1" launcher tz host_home="${HOME:-}"
+  local profile_dir="$1" launcher
   shift
-  launcher="$(resolve_launcher)"
-  tz="${CLAUDE_TZ:-$DEFAULT_TZ}"
-  load_profile_env "$home"
-  require_safe_env
-
-  ensure_profile_scaffold "$home"
-  ensure_shared_conversations "$home"
-  ensure_profile_launcher "$home"
-  check_escaping_symlinks "$home" 3 || die "profile contains top-level symlinks that point outside the profile"
+  launcher="$(resolve_launcher)" || return 1
+  reject_escaping_symlinks "$profile_dir"
   reject_shared_symlinks
-
-  export HOME="$home"
-  export XDG_CONFIG_HOME="$home/.config"
-  export XDG_CACHE_HOME="$home/.cache"
-  export XDG_DATA_HOME="$home/.local/share"
-  export TZ="$tz"
-  export DISABLE_AUTOUPDATER=1
-  export DISABLE_UPDATES=1
-  export CLAUDE_CODE_PACKAGE_MANAGER_AUTO_UPDATE=0
-  export CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL=1
-  export CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL=1
-  export PATH="$BIN_DIR:$home/.local/bin:${host_home:+$host_home/.local/bin:}$PATH"
+  load_profile_env "$profile_dir"
+  require_safe_env
+  ensure_shared_conversations "$profile_dir" || return 1
+  ensure_profile_launcher "$profile_dir" "$launcher" || return 1
+  configure_profile_environment "$profile_dir"
+  if [ -s "$BUNDLE_ROOT/CLAUDE.md" ]; then
+    exec "$launcher" --append-system-prompt "$(cat "$BUNDLE_ROOT/CLAUDE.md")" "$@"
+  fi
   exec "$launcher" "$@"
 }
 
 run_profile() {
   local name="${1:-}" home
-  if [ -n "$name" ] && [ "$name" != "--" ]; then
+  if [ -n "$name" ] && [[ "$name" != -* ]]; then
     shift
     home="$(profile_home "$name")"
   else
@@ -582,7 +674,7 @@ run_profile() {
 
 resume_profile() {
   local name="${1:-}"
-  if [ -n "$name" ] && [ "$name" != "--" ]; then
+  if [ -n "$name" ] && [[ "$name" != -* ]]; then
     shift
     [ "${1:-}" = "--" ] && shift
     run_profile "$name" -- --resume "$@"
@@ -616,17 +708,19 @@ show_current() {
 }
 
 show_paths() {
+  local launcher
+  launcher="$(resolve_launcher)" || return 1
   echo "CLAUDE_BUNDLE_ROOT=$BUNDLE_ROOT"
   echo "CLAUDE_PROFILES_ROOT=$PROFILES_ROOT"
   echo "CLAUDE_ACTIVE_PROFILE_LINK=$ACTIVE_LINK"
   echo "CLAUDE_SHARED_ROOT=$SHARED_CLAUDE_ROOT"
-  echo "CLAUDE_REAL_BIN=$(resolve_launcher)"
+  echo "CLAUDE_REAL_BIN=$launcher"
   echo "CLAUDE_TZ=${CLAUDE_TZ:-$DEFAULT_TZ}"
 }
 
 backup_profile() {
   local name="${1:-}" dest="${2:-}" home stamp
-  if [ -n "$name" ] && [ "$name" != "--" ]; then
+  if [ -n "$name" ] && [[ "$name" != -* ]]; then
     home="$(profile_home "$name")"
   else
     home="$(active_home)"
@@ -647,6 +741,9 @@ backup_profile() {
 
 doctor() {
   local ok=1 launcher tz proxy_count override_count active="<none>" runtime_link active_link
+  launcher="$(resolve_launcher)" || return 1
+  require_safe_env
+  reject_shared_symlinks
   ensure_root
   tz="${CLAUDE_TZ:-$DEFAULT_TZ}"
   echo "Bundle root:    $BUNDLE_ROOT"
@@ -662,8 +759,8 @@ doctor() {
     if active="$(active_home 2>/dev/null)"; then
       echo "Active home:    $active"
       echo "Active name:    $(active_name || true)"
-      ensure_profile_scaffold "$active"
-      ensure_shared_conversations "$active"
+      reject_escaping_symlinks "$active"
+      ensure_shared_conversations "$active" || return 1
       ensure_profile_launcher "$active"
       if check_escaping_symlinks "$active" 3; then
         echo "Profile links:  contained/shared at depth<=3"
@@ -704,8 +801,7 @@ doctor() {
         ok=0
       fi
     else
-      echo "Runtime hash:   not recorded"
-      ok=0
+      echo "Runtime hash:   external runtime explicitly allowed (no sidecar)"
     fi
   else
     echo "Launcher:       <missing or unsafe>"
@@ -750,7 +846,25 @@ doctor() {
   [ "$ok" -eq 1 ] || exit 1
 }
 
+validate_roots() {
+  local path
+  for path in "$BUNDLE_ROOT/runtime" "$RUNTIME_ROOT" "$BUNDLE_ROOT/backups"; do
+    [ ! -L "$path" ] || die "structural bundle directory must not be a symlink: $path"
+  done
+  path_under "$RUNTIME_ROOT" "$BUNDLE_ROOT" || die "runtime root escapes bundle"
+  path_under "$BUNDLE_ROOT/backups" "$BUNDLE_ROOT" || die "backup root escapes bundle"
+  if [ -z "${CLAUDE_PROFILES_ROOT+x}" ]; then
+    [ ! -L "$PROFILES_ROOT" ] || die "default profiles root must not be a symlink"
+    path_under "$PROFILES_ROOT" "$BUNDLE_ROOT" || die "profiles root escapes bundle"
+  fi
+  if [ -z "${CLAUDE_SHARED_ROOT+x}" ]; then
+    [ ! -L "$BUNDLE_ROOT/shared" ] || die "default shared parent must not be a symlink"
+    path_under "$SHARED_CLAUDE_ROOT" "$BUNDLE_ROOT" || die "shared root escapes bundle"
+  fi
+}
+
 main() {
+  validate_roots
   local cmd="${1:-help}"
   [ $# -gt 0 ] && shift || true
 

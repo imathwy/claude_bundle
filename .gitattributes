@@ -1,0 +1,7 @@
+# Runtime chunks must never be diffed or normalized as text.
+runtime/claude/versions/*.parts/part-* binary
+bin/* text eol=lf
+lib/*.py text eol=lf
+tests/*.py text eol=lf
+*.md text eol=lf
+*.sha256 text eol=lf
