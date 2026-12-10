@@ -126,6 +126,7 @@ Local-only files ignored by Git:
 - Claude runs with `TZ=JST-9` by default.
 - Proxy environment variables are refused unless `CLAUDE_ALLOW_PROXY=1` is set explicitly.
 - Claude/Anthropic/provider auth environment overrides are refused unless `CLAUDE_ALLOW_ENV_OVERRIDES=1` is set explicitly.
+- IDE-injected `CLAUDE_CODE_SSE_PORT` is accepted and preserved without enabling `CLAUDE_ALLOW_ENV_OVERRIDES`. Other provider/auth overrides remain checked.
 - External runtimes are refused unless `CLAUDE_ALLOW_EXTERNAL_RUNTIME=1` is set explicitly.
 - Auto-updates, package-manager auto-update, official marketplace auto-install, and IDE auto-install are disabled inside Claude subprocesses.
 - Profile symlinks must stay inside the profile, except the documented runtime,

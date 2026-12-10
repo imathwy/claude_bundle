@@ -540,6 +540,9 @@ override_env_lines() {
   env | awk -F= -v allowed="$allowed" '{
     name=$1
     if (index(allowed, " "name" ")) next
+    # IDE extensions inject this local transport port into integrated terminals.
+    # It does not select a provider, model, credential or profile directory.
+    if (name == "CLAUDE_CODE_SSE_PORT") next
     uname=toupper(name)
     if (uname ~ /^CLAUDE_(BUNDLE_ROOT|PROFILES_ROOT|ACTIVE_PROFILE_LINK|SHARED_ROOT|REAL_BIN|TZ|ALLOW_PROXY|ALLOW_EXTERNAL_RUNTIME|ALLOW_ENV_OVERRIDES)$/) next
     if (uname ~ /^(ANTHROPIC_|CLAUDE_|CLAUDECODE_|BEDROCK_|VERTEX_|GOOGLE_APPLICATION_CREDENTIALS$|GOOGLE_CLOUD_|AWS_)/) print name"=<set>"

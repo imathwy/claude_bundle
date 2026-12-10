@@ -21,6 +21,7 @@ Current safety gates:
 - `CLAUDE_REAL_BIN` cannot point outside the bundle unless `CLAUDE_ALLOW_EXTERNAL_RUNTIME=1` is set explicitly.
 - Real proxy variables are refused by default: `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`, and common prefixed forms such as `GLOBAL_AGENT_HTTP_PROXY`.
 - Claude/Anthropic/provider environment overrides are refused by default, including `ANTHROPIC_*`, `CLAUDE_*`, `AWS_*`, `BEDROCK_*`, `VERTEX_*`, and `GOOGLE_APPLICATION_CREDENTIALS`.
+- The exact `CLAUDE_CODE_SSE_PORT` variable injected by IDE extensions is allowed and preserved for local IDE transport. It does not enable other `CLAUDE_*` or provider/auth overrides.
 - A profile-local `.claude/profile.env` may contain only the documented Anthropic-compatible API and model keys; it is mode `600`, ignored by Git, and authorizes only the keys explicitly declared by that profile. It never enables the blanket external-environment override switch.
 - Claude runs with `TZ=JST-9` by default.
 - The bundled Claude runtime requires a SHA-256 sidecar file and is verified before every execution, including MCP initialization. Missing, malformed or mismatched hashes are errors.

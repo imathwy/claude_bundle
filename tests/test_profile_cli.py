@@ -22,7 +22,7 @@ ENV_KEYS = (
     "HOME", "TMPDIR", "TMP", "TEMP", "XDG_CONFIG_HOME", "XDG_CACHE_HOME",
     "XDG_DATA_HOME", "ANTHROPIC_MODEL", "ANTHROPIC_BASE_URL",
     "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "AWS_ACCESS_KEY_ID",
-    "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_ALLOW_ENV_OVERRIDES",
+    "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_ALLOW_ENV_OVERRIDES", "CLAUDE_CODE_SSE_PORT",
 )
 
 
@@ -510,6 +510,35 @@ class ProfileCliTests(unittest.TestCase):
         self.assertEqual(tree_state(local), before_local)
         self.assertEqual({k: v for k, v in tree_state(shared).items() if k != ".migration.lock"}, before_shared)
         self.assertEqual(self.normal_calls(), [])
+
+    def test_ide_sse_port_allows_init_run_resume_and_doctor(self):
+        b = self.bundle
+        env = {"CLAUDE_CODE_SSE_PORT": "62282"}
+        self.ok(b.call("init", "alice", env=env))
+        self.ok(b.call("switch", "alice"))
+        for args in (("run", "alice", "--", "--version"),
+                     ("resume", "alice", "--", "--help"), ("doctor",)):
+            with self.subTest(args=args):
+                self.ok(b.call(*args, env=env))
+        self.assertEqual(len(b.calls()), 3)
+        for call in b.calls():
+            self.assertEqual(call["env"]["CLAUDE_CODE_SSE_PORT"], "62282")
+            self.assertIsNone(call["env"]["CLAUDE_ALLOW_ENV_OVERRIDES"])
+
+    def test_ide_sse_port_does_not_allow_other_overrides_or_expose_values(self):
+        b = self.bundle
+        secret = "synthetic-value-must-not-appear"
+        for key in ("ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "ANTHROPIC_MODEL",
+                    "AWS_ACCESS_KEY_ID", "CLAUDE_CODE_USE_BEDROCK",
+                    "CLAUDE_CONFIG_DIR", "CLAUDE_CODE_SSE_PORT_EXTRA"):
+            with self.subTest(key=key):
+                result = b.call("init", "alice", env={"CLAUDE_CODE_SSE_PORT": "62282", key: secret})
+                self.refused(result)
+                self.assertIn(key + "=<set>", result.stderr)
+                self.assertNotIn("CLAUDE_CODE_SSE_PORT=<set>", result.stderr)
+                self.assertNotIn(secret, result.stdout + result.stderr)
+                self.assertEqual(b.calls(), [])
+                self.assertFalse((b.root / "profiles/alice").exists())
 
     def test_init_rejects_unapproved_external_provider_environment(self):
         b = self.bundle
