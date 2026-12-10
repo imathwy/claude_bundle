@@ -148,6 +148,20 @@ After cloning or moving the bundle:
 
 If you cloned a fresh copy, there are no real accounts in it. Add accounts with `init` or import a profile explicitly.
 
+Only the current pinned runtime is tracked in the current tree. When updating,
+replace the runtime whitelist in `.gitignore`, the `runtime/claude/current` link,
+and the SHA-256 manifest together; remove older split parts from the tracked tree.
+Locally retained old binaries may still be used by running sessions and are not
+included in the repository's current tree.
+
+For a small fresh clone that excludes historical runtime objects, use:
+
+```bash
+git clone --depth 1 https://github.com/imathwy/claude_bundle.git
+```
+
+A full clone retains older runtimes in Git history.
+
 ## Import And Backup
 
 Import an existing Claude home into a new local profile:

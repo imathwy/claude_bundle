@@ -117,8 +117,6 @@ set_active_link() {
   fi
 }
 
-# ensure_runtime_available provided by runtime helpers below
-
 # GNU/Linux runtime helpers. All checks use explicit failure propagation because
 # these functions are also called from command substitutions / conditional lists.
 verify_runtime_hash() {
@@ -351,17 +349,6 @@ ensure_profile_scaffold() {
   ensure_lean_mcp_config "$home"
 }
 
-ensure_shared_state() {
-  local name
-  mkdir -p "$SHARED_CLAUDE_ROOT"
-  for name in projects sessions tasks file-history session-env shell-snapshots downloads; do
-    mkdir -p "$SHARED_CLAUDE_ROOT/$name"
-  done
-  touch "$SHARED_CLAUDE_ROOT/history.jsonl"
-  chmod 700 "$BUNDLE_ROOT/shared" "$SHARED_CLAUDE_ROOT" "$SHARED_CLAUDE_ROOT"/* 2>/dev/null || true
-  chmod 600 "$SHARED_CLAUDE_ROOT/history.jsonl" 2>/dev/null || true
-}
-
 ensure_shared_conversations() {
   local profile_dir="$1"
   reject_escaping_symlinks "$profile_dir"
@@ -379,8 +366,6 @@ relative_to_dir() {
     printf '%s\n' "$target"
   fi
 }
-
-# ensure_profile_launcher provided by runtime helpers below
 
 profile_symlink_target_allowed() {
   local root="$1" link="$2" target="$3" rel
@@ -600,8 +585,6 @@ require_safe_env() {
     die "Claude/Anthropic/provider environment overrides detected; unset them or set CLAUDE_ALLOW_ENV_OVERRIDES=1 explicitly"
   fi
 }
-
-# resolve_launcher provided by runtime helpers below
 
 init_profile() {
   local name="$1" home

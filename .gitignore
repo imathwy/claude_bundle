@@ -13,11 +13,11 @@ shared/claude/**
 backups/*
 !backups/.keep
 
-# Reassembled runtime is generated from tracked split parts.
+# Ship only the pinned runtime. Reassembled and legacy runtime files stay local.
 runtime/claude/versions/*
-!runtime/claude/versions/*.sha256
-!runtime/claude/versions/*.parts/
-!runtime/claude/versions/*.parts/**
+!runtime/claude/versions/2.1.337.sha256
+!runtime/claude/versions/2.1.337.parts/
+!runtime/claude/versions/2.1.337.parts/**
 runtime/claude/versions/*.tmp.*
 
 # Workspace-local temporary, build and tool-cache data.
