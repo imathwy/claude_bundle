@@ -528,6 +528,259 @@ class ProfileCliTests(unittest.TestCase):
         self.assertEqual(tree_state(tasks), before)
         self.assertEqual(b.calls(), [])
 
+    def test_claude_task_output_links_allow_run_resume_and_doctor(self):
+        b = self.bundle
+        home = b.profile()
+        tasks = home / ".cache/tmp/claude-0/project with spaces/session-123/tasks"
+        tasks.mkdir(parents=True)
+        target = b.root / "shared/claude/projects/project with spaces/session-123/subagents/agent-a123.jsonl"
+        target.parent.mkdir(parents=True)
+        target.write_text("synthetic agent transcript\n")
+        (tasks / "a123.output").symlink_to(target)
+        worktree = b.root / "shared/claude/projects/project with spaces--claude-worktrees-role-arm"
+        worktree_log = worktree / "session-123/subagents/agent-a789.jsonl"
+        worktree_log.parent.mkdir(parents=True)
+        worktree_log.touch()
+        (tasks / "a789.output").symlink_to(worktree_log)
+        (tasks / "a790.output").symlink_to(worktree_log.with_name("agent-a790.jsonl"))
+        # Old task links can outlive the corresponding log file.
+        (tasks / "a456.output").symlink_to(target.with_name("agent-a456.jsonl"))
+        (b.root / "profiles/current").symlink_to("alice")
+        for args in [("run", "alice", "--", "--version"),
+                     ("resume", "alice", "--", "--help"), ("doctor",)]:
+            with self.subTest(args=args):
+                self.ok(b.call(*args))
+        self.assertEqual(target.read_text(), "synthetic agent transcript\n")
+        self.assertEqual(len(self.normal_calls()), 2)
+
+    def test_resumed_task_outputs_allow_distinct_cache_and_transcript_sessions(self):
+        b = self.bundle
+        home = b.profile()
+        cache_session = "f0674c6b-0a64-48dc-a3c3-02c6ff7f48e4"
+        log_session = "a139dac2-0e73-45a0-b9e3-1d0ca076defb"
+        project = "-volume-math-users-zcwang"
+        tasks = home / ".cache/tmp/claude-0" / project / cache_session / "tasks"
+        tasks.mkdir(parents=True)
+        links = {}
+        transcripts = {}
+        for number, agent in enumerate(("aed3b7d5309474fcb", "ae9b8b806037ccd5a")):
+            for suffix in ("", "--claude-worktrees-role-arm"):
+                agent_id = agent + ("-worktree" if suffix else "")
+                target = b.root / "shared/claude/projects" / (project + suffix) / log_session / "subagents" / f"agent-{agent_id}.jsonl"
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if number == 0:
+                    target.write_text("preserve resumed agent transcript\n")
+                    transcripts[target] = target.read_bytes()
+                # Cover both live and dangling logs, absolute and relative links.
+                link = tasks / f"{agent_id}.output"
+                link.symlink_to(os.path.relpath(target, tasks) if suffix else target)
+                links[link] = os.readlink(link)
+        (b.root / "profiles/current").symlink_to("alice")
+        for args in (("resume", "alice", "--", "--help"),
+                     ("run", "alice", "--", "--version"), ("doctor",)):
+            with self.subTest(args=args):
+                self.ok(b.call(*args))
+        self.assertEqual(len(self.normal_calls()), 2)
+        for link, target in links.items():
+            self.assertEqual(os.readlink(link), target)
+        for target, content in transcripts.items():
+            self.assertEqual(target.read_bytes(), content)
+
+    def test_claude_task_output_links_reject_mismatched_or_external_targets(self):
+        b = self.bundle
+        home = b.profile(mcp=False)
+        tasks = home / ".cache/tmp/claude-0/project/session-123/tasks"
+        tasks.mkdir(parents=True)
+        shared = b.root / "shared/claude"
+        targets = [
+            shared / "projects/other--claude-worktrees-role-arm/session-123/subagents/agent-a123.jsonl",
+            shared / "projects/project--claude-worktrees-/session-123/subagents/agent-a123.jsonl",
+            shared / "projects/project--claude-worktrees-role-arm/nested/session-123/subagents/agent-a123.jsonl",
+            shared / "projects/project--claude-worktrees-role-arm/bad_session/subagents/agent-a123.jsonl",
+            shared / "projects/project--claude-worktrees-role-arm/session-123/subagents/agent-other.jsonl",
+            shared / "projects/project/nested/other-session/subagents/agent-a123.jsonl",
+            shared / "projects/project/other-session/subagents/agent-other.jsonl",
+            shared / "projects/project-extra/other-session/subagents/agent-a123.jsonl",
+            shared / "projects/project/subagents/agent-a123.jsonl",
+            shared / "projects/project/session-123/subagents/agent-other.jsonl",
+            shared / "history.jsonl",
+            b.root / "profiles/bob/.claude/.credentials.json",
+            self.base / "outside-agent.jsonl",
+        ]
+        link = tasks / "a123.output"
+        for target in targets:
+            with self.subTest(target=target):
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text("preserve target")
+                link.symlink_to(target)
+                result = b.call("run", "alice", "--", "--version")
+                self.refused(result)
+                self.assertIn("escaping symlink:", result.stderr)
+                self.assertEqual(target.read_text(), "preserve target")
+                self.assertEqual(b.calls(), [])
+                link.unlink()
+
+    def test_claude_task_output_exception_requires_exact_layout_and_containment(self):
+        b = self.bundle
+        home = b.profile(mcp=False)
+        shared = b.root / "shared/claude/projects"
+        target = shared / "project/session-123/subagents/agent-a123.jsonl"
+        target.parent.mkdir(parents=True)
+        target.write_text("preserve transcript")
+        for relative in [".cache/tmp/other/project/session-123/tasks/a123.output",
+                         ".cache/tmp/claude-0/project/session-123/a123.output",
+                         ".cache/tmp/claude-0/project/session-123/tasks/nested/a123.output"]:
+            with self.subTest(relative=relative):
+                link = home / relative
+                link.parent.mkdir(parents=True, exist_ok=True)
+                link.symlink_to(target)
+                self.refused(b.call("run", "alice", "--", "--version"))
+                self.assertEqual(b.calls(), [])
+                link.unlink()
+        # A matching-looking shared path must still resolve inside projects.
+        outside = self.base / "outside-log.jsonl"
+        outside.write_text("preserve external log")
+        target.unlink()
+        target.symlink_to(outside)
+        link = home / ".cache/tmp/claude-0/project/session-123/tasks/a123.output"
+        link.parent.mkdir(parents=True, exist_ok=True)
+        link.symlink_to(target)
+        self.refused(b.call("run", "alice", "--", "--version"))
+        self.assertEqual(b.calls(), [])
+        self.assertEqual(outside.read_text(), "preserve external log")
+
+    def test_uv_build_python_links_allow_run_resume_and_doctor(self):
+        b = self.bundle
+        home = b.profile()
+        interpreter = Path('/usr/bin/python3').resolve()
+        self.assertTrue(interpreter.is_file())
+        links = {}
+        for directory in ('archive-v0/cache-entry', 'builds-v0/.tmpIYtPog'):
+            for name in ('python', 'python3', interpreter.name):
+                link = home / '.cache/uv' / directory / 'bin' / name
+                if link in links:
+                    continue
+                link.parent.mkdir(parents=True, exist_ok=True)
+                link.symlink_to(interpreter)
+                links[link] = os.readlink(link)
+        (b.root / 'profiles/current').symlink_to('alice')
+        for args in (('run', 'alice', '--', '--version'),
+                     ('resume', 'alice', '--', '--help'), ('doctor',)):
+            with self.subTest(args=args):
+                self.ok(b.call(*args))
+        for link, target in links.items():
+            self.assertEqual(os.readlink(link), target)
+
+    def test_uv_build_exception_rejects_other_paths_and_targets(self):
+        b = self.bundle
+        home = b.profile(mcp=False)
+        interpreter = Path('/usr/bin/python3').resolve()
+        outside = self.base / 'python3'
+        outside.write_text('#!/bin/sh\nexit 99\n')
+        outside.chmod(0o700)
+        valid = '.cache/uv/builds-v0/.tmpIYtPog/bin/python'
+        cases = [(valid, outside), (valid, Path('/usr/bin/sh').resolve())]
+        cases += [(relative, interpreter) for relative in (
+            '.cache/uv/builds-v0/arbitrary/bin/python',
+            '.cache/uv/builds-v0/.tmp/bin/python',
+            '.cache/uv/builds-v0/.tmpIYtPog/nested/bin/python',
+            '.cache/uv/builds-v0/.tmpIYtPog/bin/not-python',
+        )]
+        for relative, target in cases:
+            with self.subTest(relative=relative, target=target):
+                link = home / relative
+                link.parent.mkdir(parents=True, exist_ok=True)
+                link.symlink_to(target)
+                self.refused(b.call('run', 'alice', '--', '--version'))
+                self.assertEqual(b.calls(), [])
+                link.unlink()
+
+    def codex_runtime_fixture(self, *, cached=False):
+        codex = self.base / "codex_bundle"
+        directory = ".work/runtime-cache-0" if cached else "runtime/codex/versions"
+        runtime = codex / directory / "0.0.0-test/bin/codex"
+        runtime.parent.mkdir(parents=True, exist_ok=True)
+        runtime.write_text("#!/bin/sh\nexit 97\n")
+        runtime.chmod(0o700)
+        return runtime
+
+    def test_codex_runtime_helper_links_allow_run_resume_and_doctor(self):
+        b = self.bundle
+        home = b.profile()
+        original_links = {}
+        for cached in (False, True):
+            runtime = self.codex_runtime_fixture(cached=cached)
+            for layout in ("arg0", "arg0-linux"):
+                helpers = home / ".codex/tmp" / layout / ("codex-arg0Cache" if cached else "codex-arg0Runtime")
+                helpers.mkdir(parents=True)
+                for name in ("apply_patch", "applypatch", "codex-linux-sandbox", "codex-execve-wrapper"):
+                    link = helpers / name
+                    link.symlink_to(runtime)
+                    original_links[link] = os.readlink(link)
+        (b.root / "profiles/current").symlink_to("alice")
+        for args in (("run", "alice", "--", "--version"),
+                     ("resume", "alice", "--", "--help"), ("doctor",)):
+            with self.subTest(args=args):
+                self.ok(b.call(*args))
+        self.assertEqual(len(self.normal_calls()), 2)
+        for link, target in original_links.items():
+            self.assertEqual(os.readlink(link), target)
+
+    def test_codex_helper_exception_rejects_unrelated_paths_and_targets(self):
+        b = self.bundle
+        home = b.profile(mcp=False)
+        runtime = self.codex_runtime_fixture()
+        valid_relative = ".codex/tmp/arg0-linux/codex-arg0Test/apply_patch"
+        invalid_links = (
+            ".codex/other/arg0-linux/codex-arg0Test/apply_patch",
+            ".codex/tmp/arg0-linux/not-codex/apply_patch",
+            ".codex/tmp/arg0-linux/codex-arg0Test/nested/apply_patch",
+            ".codex/tmp/arg0-linux/codex-arg0Test/arbitrary-command",
+            ".local/bin/apply_patch",
+        )
+        invalid_targets = (
+            self.base / "outside/bin/codex",
+            self.base / "codex_bundle_extra/runtime/codex/versions/test/bin/codex",
+            self.base / "codex_bundle/profiles/other/bin/codex",
+            self.base / "codex_bundle/.work/runtime-cache-other/test/bin/codex",
+            runtime.parent / "codex-code-mode-host",
+            runtime.parent / "nested/codex",
+        )
+        for target in invalid_targets:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("#!/bin/sh\nexit 98\n")
+            target.chmod(0o700)
+        cases = [(relative, runtime) for relative in invalid_links]
+        cases.extend((valid_relative, target) for target in invalid_targets)
+        for relative, target in cases:
+            with self.subTest(relative=relative, target=target):
+                link = home / relative
+                link.parent.mkdir(parents=True, exist_ok=True)
+                link.symlink_to(target)
+                self.refused(b.call("run", "alice", "--", "--version"))
+                self.assertEqual(b.calls(), [])
+                self.assertFalse((home / ".claude.json").exists())
+                link.unlink()
+
+    def test_codex_helpers_require_live_executable_and_contained_resolution(self):
+        b = self.bundle
+        home = b.profile(mcp=False)
+        runtime = self.codex_runtime_fixture()
+        link = home / ".codex/tmp/arg0-linux/codex-arg0Test/apply_patch"
+        link.parent.mkdir(parents=True)
+        link.symlink_to(runtime)
+        runtime.chmod(0o600)
+        self.refused(b.call("run", "alice", "--", "--version"))
+        runtime.unlink()
+        self.refused(b.call("run", "alice", "--", "--version"))
+        outside = self.base / "unrelated-executable"
+        outside.write_text("#!/bin/sh\nexit 99\n")
+        outside.chmod(0o700)
+        runtime.symlink_to(outside)
+        self.refused(b.call("run", "alice", "--", "--version"))
+        self.assertEqual(b.calls(), [])
+        self.assertEqual(outside.read_text(), "#!/bin/sh\nexit 99\n")
+
     def test_doctor_rejects_escape_before_mcp_or_scaffold_writes(self):
         b = self.bundle
         home = b.profile(mcp=False)

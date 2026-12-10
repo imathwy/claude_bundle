@@ -128,7 +128,11 @@ Local-only files ignored by Git:
 - Claude/Anthropic/provider auth environment overrides are refused unless `CLAUDE_ALLOW_ENV_OVERRIDES=1` is set explicitly.
 - External runtimes are refused unless `CLAUDE_ALLOW_EXTERNAL_RUNTIME=1` is set explicitly.
 - Auto-updates, package-manager auto-update, official marketplace auto-install, and IDE auto-install are disabled inside Claude subprocesses.
-- Profile symlinks must stay inside the profile, except approved links to the bundled runtime and shared Claude state.
+- Profile symlinks must stay inside the profile, except the documented runtime,
+  shared-state and toolchain links. When Codex runs under a Claude profile's
+  `HOME`, its temporary helper links may point to an installed or cached runtime
+  in the sibling `codex_bundle`. Only known helper names and executable runtime
+  targets are accepted; the launcher preserves those links.
 - Shared-state symlinks must stay inside `shared/claude/`.
 
 See `SECURITY.md` for the detailed model.
@@ -182,9 +186,12 @@ persistent workspace whenever possible, avoiding `/tmp`, `/var/tmp` and `/root`.
 The launcher sets `TMPDIR`, `TMP` and `TEMP` to the selected profile's
 `.cache/tmp`; its existing account-specific `HOME` and XDG directories are retained.
 
-The pinned default runtime is Claude Code **2.1.296**. This is a reproducible
+The pinned default runtime is Claude Code **2.1.337**. This is a reproducible
 bundled version, not a claim about the latest upstream release. Restart existing
-windows to load launcher and system-instruction changes.
+windows to load launcher and system-instruction changes. The 2.1.337 Linux x64
+binary was extracted from the official `@anthropic-ai/claude-code-linux-x64`
+npm package after verifying its published SHA-512 integrity; the bundle records
+the extracted binary and split parts with SHA-256 sidecars.
 
 ## Offline regression checks
 

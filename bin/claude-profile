@@ -397,6 +397,12 @@ profile_symlink_target_allowed() {
       return 1
       ;;
   esac
+  if claude_task_output_link_allowed "$root" "$link" "$target"; then
+    return 0
+  fi
+  if codex_runtime_helper_link_allowed "$root" "$link" "$target"; then
+    return 0
+  fi
   if uv_cache_python_link_allowed "$root" "$link" "$target"; then
     return 0
   fi
@@ -404,6 +410,44 @@ profile_symlink_target_allowed() {
     return 0
   fi
   path_under "$target" "$root"
+}
+
+# Claude records background agent output in shared conversation logs. Permit
+# only the matching project/agent link created in its temporary tree. A resumed
+# conversation can use a new temporary session ID while retaining its log ID.
+claude_task_output_link_allowed() {
+  local root="$1" link="$2" target="$3" rel project agent projects target_project
+  rel="${link#$root/}"
+  [[ "$rel" =~ ^\.cache/tmp/claude-[0-9]+/([^/]+)/([A-Za-z0-9-]+)/tasks/([A-Za-z0-9_-]+)\.output$ ]] || return 1
+  project="${BASH_REMATCH[1]}"
+  agent="${BASH_REMATCH[3]}"
+  projects="$(resolve_path "$SHARED_CLAUDE_ROOT/projects")" || return 1
+  [[ "$target" == "$projects/"* ]] || return 1
+
+  # Worktree agents keep the base project in the task cache but log under
+  # the encoded .claude/worktrees/<name> project in shared state.
+  rel="${target#"$projects/"}"
+  [[ "$rel" =~ ^([^/]+)/([A-Za-z0-9-]+)/subagents/agent-([A-Za-z0-9_-]+)\.jsonl$ ]] || return 1
+  target_project="${BASH_REMATCH[1]}"
+  [ "${BASH_REMATCH[3]}" = "$agent" ] || return 1
+  [[ "$target_project" == "$project" || "$target_project" == "$project"--claude-worktrees-?* ]]
+}
+
+# Codex invoked from Claude's profile HOME creates these temporary helper links.
+# Only accept its known commands and installed/cached runtimes in the sibling
+# bundle; other .codex links still obey normal profile containment checks.
+codex_runtime_helper_link_allowed() {
+  local root="$1" link="$2" target="$3" rel codex_root
+  rel="${link#$root/}"
+  [[ "$rel" =~ ^\.codex/tmp/(arg0|arg0-linux)/codex-arg[[:alnum:]]+/(apply_patch|applypatch|codex-linux-sandbox|codex-execve-wrapper)$ ]] || return 1
+  codex_root="$(resolve_path "$BUNDLE_ROOT/..")/codex_bundle"
+  [ -d "$codex_root" ] && [ ! -L "$codex_root" ] || return 1
+  case "$target" in
+    "$codex_root/"*) rel="${target#$codex_root/}" ;;
+    *) return 1 ;;
+  esac
+  [[ "$rel" =~ ^(runtime/codex/versions|\.work/runtime-cache-[0-9]+)/[^/]+/bin/codex$ ]] || return 1
+  [ -f "$target" ] && [ -x "$target" ]
 }
 
 lean_toolchain_link_allowed() {
@@ -428,11 +472,14 @@ uv_cache_python_link_allowed() {
   local root="$1" link="$2" target="$3" rel tail archive name target_dir
   rel="${link#$root/}"
   case "$rel" in
-    .cache/uv/archive-v0/*) ;;
+    .cache/uv/archive-v0/*) tail="${rel#.cache/uv/archive-v0/}" ;;
+    .cache/uv/builds-v0/*)
+      tail="${rel#.cache/uv/builds-v0/}"
+      [[ "${tail%%/*}" =~ ^\.tmp[[:alnum:]_-]+$ ]] || return 1
+      ;;
     *) return 1 ;;
   esac
 
-  tail="${rel#.cache/uv/archive-v0/}"
   archive="${tail%%/*}"
   tail="${tail#*/}"
   [ -n "$archive" ] || return 1
